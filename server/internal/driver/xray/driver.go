@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -32,8 +33,44 @@ import (
 //     内核侧实际状态由指令队列推进（P1 不做强一致对账，P3 对账任务负责）。
 //   - enable=false 的语义 = 内核移除该用户（rmu，秒级断连）；启用 = adu 重加。
 
-// HeartbeatFreshSeconds 是心跳新鲜阈值（秒）：超过视为离线（agent 心跳周期 30s 的 4 倍）。
+// HeartbeatFreshSeconds 是心跳新鲜阈值的默认值（秒）：超过视为离线（agent 心跳周期 30s 的 4 倍）。
+//
+// ⚠️ 实际生效值请用 heartbeatFreshSeconds()，它支持环境变量覆盖。
+// 保留本常量是为了兼容既有引用（agent_upgrade.go 等按默认值做展示/判定）。
 const HeartbeatFreshSeconds = 120
+
+// heartbeatFreshSeconds 返回实际生效的心跳新鲜阈值（秒）。
+//
+// 为什么可配（2026-12-05 面板整机迁移实战）：120s 是「agent 心跳周期 30s 的 4 倍」，
+// 在正常运行下够用；但面板整机迁移、换 IP、DNS 切换、CF 回源抖动这类场景，
+// 心跳中断很容易超过 120s。一旦被判 offline，collector/reconcile.go 会**直接跳过**
+// 该节点（见那里的注释「健康检查已判离线的节点直接放弃」），于是节点既拿不到新配置、
+// 也不会被 reconcile 拉回 online —— 只能等下一轮 health-check 或人工重启 agent。
+//
+// 实测：迁移当天两台节点在 522 抖动窗口内被判 offline，恢复后仍显示离线，
+// 必须 `systemctl restart controlhub-node` 才回来。放宽阈值可显著降低这类误判。
+//
+// 环境变量：PANEL_XRAY_HEARTBEAT_FRESH_SEC（默认 120，<=0 视为默认）。
+func heartbeatFreshSeconds() int {
+	n := envInt("PANEL_XRAY_HEARTBEAT_FRESH_SEC", HeartbeatFreshSeconds)
+	if n <= 0 {
+		return HeartbeatFreshSeconds
+	}
+	return n
+}
+
+// envInt 读整数环境变量（本包私有，避免为一个小工具引入跨包依赖）。
+func envInt(key string, def int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return def
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return def
+	}
+	return n
+}
 
 // 指令动作常量（与 nodeapi.Action* 逐字一致；此处复制一份避免驱动包反向依赖 nodeapi）。
 const (
@@ -369,7 +406,7 @@ func (d *Driver) HealthCheck(ctx context.Context) (panel.Health, error) {
 	}
 
 	age := int64(d.cfg.Now().Sub(*last).Seconds())
-	if age > HeartbeatFreshSeconds {
+	if age > int64(heartbeatFreshSeconds()) {
 		return panel.Health{OK: false, LatencyMs: 0, Error: fmt.Sprintf("心跳超时（%ds 未上报）", age)}, nil
 	}
 

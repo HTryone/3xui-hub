@@ -112,12 +112,16 @@ func (o *RealNodeOps) HealthCheck(ctx context.Context, n *NodeRecord) (HealthRes
 // 两条路径都要给延迟：定时任务走 collector 的 xray 驱动，而「测试」按钮走这里 ——
 // 之前这里只判心跳、恒返回 lattecy=0，于是面板上点测试永远显示「—」，
 // 定时任务那边补的 TCP 握手延迟根本到不了前端。
+//
+// ⚠️ 阈值必须与驱动层同源：这里曾写死 120s，与 xray.HeartbeatFreshSeconds 各写一份，
+// 改一处另一处就漂移（「测试」按钮判 online、定时任务判 offline 的诡异现象）。
+// 统一走 xray.HeartbeatFreshSeconds（可被 PANEL_XRAY_HEARTBEAT_FRESH_SEC 覆盖）。
 func (o *RealNodeOps) healthCheckXray(ctx context.Context, n *NodeRecord) (HealthResult, error) {
 	if n.LastCheckAt == nil {
 		return HealthResult{Error: "节点尚未注册（无心跳）"}, nil
 	}
 	age := time.Since(*n.LastCheckAt)
-	if age > 120*time.Second {
+	if age > time.Duration(xray.HeartbeatFreshSeconds)*time.Second {
 		return HealthResult{Error: fmt.Sprintf("心跳超时（%.0fs 未上报）", age.Seconds())}, nil
 	}
 	return HealthResult{OK: true, LatencyMs: o.tcpLatencyXray(ctx, n)}, nil
